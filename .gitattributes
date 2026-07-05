@@ -1,0 +1,4 @@
+# Normalise line endings in the repo (LF), let Git handle the working tree.
+* text=auto
+# Keep saved-from-the-site HTML fixtures byte-exact (no EOL munging).
+tests/fixtures/** binary

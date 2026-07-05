@@ -100,7 +100,15 @@ class MongoRepo:
         )
         return result.upserted_id is not None
 
-    # -- transformed writes --------------------------------------------------
+    # -- transformed reads/writes -------------------------------------------
+    def has_transformed_version(self, identifier: str, file_hash: str) -> bool:
+        return (
+            self.transformed.find_one(
+                {"identifier": identifier, "file_hash": file_hash}, {"_id": 1}
+            )
+            is not None
+        )
+
     def upsert_transformed(self, doc: dict) -> bool:
         doc = {**doc, "transformed_at": _now()}
         result = self.transformed.update_one(

@@ -36,6 +36,37 @@ def _clean_identifier(raw: str) -> str:
     return _WHITESPACE.sub("", raw or "").strip()
 
 
+def parse_listing_rows(response, body_code: str, partition_date: str) -> list[DecisionItem]:
+    """Extract listing metadata from a search-results page.
+
+    Pure w.r.t. spider state (takes a Scrapy response + the two context values)
+    so it can be unit-tested against saved fixture HTML. Rows we can't parse
+    (missing identifier or href) are skipped; the caller counts them.
+    """
+    items: list[DecisionItem] = []
+    for row in response.css("li.each-item"):
+        ident_raw = (
+            row.css("h2.title a::attr(title)").get()
+            or row.css("h2.title a::text").get()
+            or ""
+        )
+        identifier = _clean_identifier(ident_raw)
+        href = row.css("h2.title a::attr(href)").get()
+        if not identifier or not href:
+            continue
+        items.append(
+            DecisionItem(
+                identifier=identifier,
+                doc_url=response.urljoin(href),
+                body=body_code,
+                partition_date=partition_date,
+                description=(row.css("p.description::text").get() or "").strip() or None,
+                published_date=(row.css("span.date::text").get() or "").strip() or None,
+            )
+        )
+    return items
+
+
 class DecisionsSpider(scrapy.Spider):
     """Lists WRC decision records for a date range, one body at a time.
 
@@ -126,36 +157,20 @@ class DecisionsSpider(scrapy.Spider):
     def parse_results(self, response, body: Body, window: TimeWindow, page: int):
         """Parse one listing page: emit a document request per row, then paginate."""
         report = self._report_for(body, window)
-        rows = response.css("li.each-item")
+        raw_row_count = len(response.css("li.each-item"))
+        items = parse_listing_rows(response, body.code, window.partition_date)
+        report.records_found += len(items)
+        # Rows present in the HTML but not parseable are logged, not silently lost.
+        for _ in range(raw_row_count - len(items)):
+            report.record_failure(response.url, response.status, "unparseable_row")
 
-        for row in rows:
-            ident_raw = (
-                row.css("h2.title a::attr(title)").get()
-                or row.css("h2.title a::text").get()
-                or ""
-            )
-            identifier = _clean_identifier(ident_raw)
-            href = row.css("h2.title a::attr(href)").get()
-            if not identifier or not href:
-                report.record_failure(response.url, response.status, "unparseable_row")
-                continue
-
-            report.records_found += 1
-            item = DecisionItem(
-                identifier=identifier,
-                doc_url=response.urljoin(href),
-                body=body.code,
-                partition_date=window.partition_date,
-                description=(row.css("p.description::text").get() or "").strip() or None,
-                published_date=(row.css("span.date::text").get() or "").strip() or None,
-            )
-
+        for item in items:
             # Discovery mode: count the record but don't fetch the document.
             if not self.download:
                 continue
 
             # Fast re-run mode (off by default): don't even fetch a known id.
-            if self._skip_repo is not None and self._skip_repo.has_identifier(identifier):
+            if self._skip_repo is not None and self._skip_repo.has_identifier(item.identifier):
                 self.mark_scraped(item, changed=False)
                 continue
 
@@ -169,11 +184,11 @@ class DecisionsSpider(scrapy.Spider):
 
         self.logger.info(
             "page_parsed body=%s partition=%s page=%d rows=%d",
-            body.code, window.label, page, len(rows),
+            body.code, window.label, page, raw_row_count,
         )
 
         # Empty page => past the end of this window's results: stop paging.
-        if rows:
+        if raw_row_count:
             yield self._page_request(body, window, page + 1)
 
     def parse_document(self, response, item: DecisionItem):

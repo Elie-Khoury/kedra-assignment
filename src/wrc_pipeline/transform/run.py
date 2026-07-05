@@ -87,7 +87,14 @@ def run_transform(start: str, end: str, settings: Settings | None = None) -> dic
                 new_hash = hashlib.sha256(out_bytes).hexdigest()
                 new_key = f"{identifier}.{record['file_ext']}"  # rename to identifier.ext
 
-                inserted = _upsert(
+                # Idempotent + crash-safe: skip if already transformed; otherwise
+                # write the blob FIRST, then the metadata — so a metadata row
+                # never points at a missing silver object.
+                if repo.has_transformed_version(identifier, new_hash):
+                    transformed += 1
+                    continue
+                _store_bytes(store, settings.silver_bucket, new_key, out_bytes, record.get("content_type"))
+                _upsert(
                     repo,
                     {
                         "identifier": identifier,
@@ -100,11 +107,7 @@ def run_transform(start: str, end: str, settings: Settings | None = None) -> dic
                         "transform_version": 1,
                     },
                 )
-                if inserted:
-                    _store_bytes(store, settings.silver_bucket, new_key, out_bytes, record.get("content_type"))
-                    transformed += 1
-                else:
-                    transformed += 1  # already transformed in a prior run: still a success, just a no-op
+                transformed += 1
 
             except UnexpectedPageStructure as exc:
                 failed += 1
