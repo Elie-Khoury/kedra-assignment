@@ -23,11 +23,10 @@ import hashlib
 from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
 
 from wrc_pipeline.config import Settings, get_settings
-from wrc_pipeline.documents import is_html
 from wrc_pipeline.logging import configure_logging, get_logger
 from wrc_pipeline.storage.mongo import MongoRepo
 from wrc_pipeline.storage.objectstore import ObjectStore
-from wrc_pipeline.transform.html_clean import UnexpectedPageStructure, extract_decision_content
+from wrc_pipeline.transform.html_clean import UnexpectedPageStructure, clean_document
 
 # Retriable I/O errors (network blips against Mongo/MinIO) get a bounded
 # exponential backoff; a bad page's UnexpectedPageStructure is NOT retried —
@@ -78,11 +77,8 @@ def run_transform(start: str, end: str, settings: Settings | None = None) -> dic
             identifier = record["identifier"]
             try:
                 raw = _fetch_bytes(store, settings.landing_bucket, record["file_path"])
-
-                if is_html(record.get("content_type")):
-                    out_bytes = extract_decision_content(raw)
-                else:
-                    out_bytes = raw  # PDF/DOC: pass through untouched (requirement 6a)
+                # HTML -> extract decision content; PDF/DOC -> pass through.
+                out_bytes = clean_document(raw, record.get("content_type"))
 
                 new_hash = hashlib.sha256(out_bytes).hexdigest()
                 new_key = f"{identifier}.{record['file_ext']}"  # rename to identifier.ext

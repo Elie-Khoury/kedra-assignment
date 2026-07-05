@@ -17,8 +17,22 @@ from __future__ import annotations
 
 from bs4 import BeautifulSoup
 
+from wrc_pipeline.documents import is_html
+
 CONTENT_SELECTOR = "div.content"
 TITLE_SELECTOR = "h1.page-title"
+
+
+def clean_document(raw: bytes, content_type: str | None) -> bytes:
+    """Transform-step content rule (requirement 6-c-i/ii).
+
+    HTML -> keep only the decision content (chrome stripped). PDF/DOC/anything
+    else -> passed through untouched. Isolated as a pure function so both
+    branches are directly unit-testable.
+    """
+    if is_html(content_type):
+        return extract_decision_content(raw)
+    return raw
 
 
 class UnexpectedPageStructure(Exception):

@@ -17,7 +17,7 @@ import scrapy
 from scrapy.spidermiddlewares.httperror import HttpError
 
 from wrc_pipeline.config import get_settings
-from wrc_pipeline.documents import canonicalize_document
+from wrc_pipeline.documents import canonicalize_document, is_html
 from wrc_pipeline.models import Body, DecisionItem, PartitionReport
 from wrc_pipeline.partitions import TimeWindow, month_windows
 from wrc_pipeline.storage.objectstore import ext_for_content_type
@@ -205,8 +205,10 @@ class DecisionsSpider(scrapy.Spider):
         item.raw_bytes = raw
         item.file_hash = hashlib.sha256(raw).hexdigest()
         item.file_ext = ext_for_content_type(item.content_type)
-        # Enrich metadata with the decision heading when present (HTML pages).
-        item.title = (response.css("div.content h1::text").get() or "").strip() or None
+        # Enrich metadata with the decision heading — HTML only. A PDF/DOC comes
+        # back as a binary Response with no .css(), so guard on content type.
+        if is_html(item.content_type):
+            item.title = (response.css("div.content h1::text").get() or "").strip() or None
         yield item
 
     def doc_errback(self, failure):
