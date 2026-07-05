@@ -51,11 +51,15 @@ class DecisionsSpider(scrapy.Spider):
         start: str,
         end: str,
         bodies: str | None = None,
+        download: str = "true",
         **kwargs,
     ) -> None:
         super().__init__(**kwargs)
         self.settings_obj = get_settings()
         self.search_url = self.settings_obj.search_base_url
+        # Discovery mode: list + report counts without fetching documents.
+        # Useful to preview volume / verify partition sizing before a full run.
+        self.download = str(download).lower() not in {"false", "0", "no"}
 
         self.window_list: list[TimeWindow] = month_windows(
             date.fromisoformat(start), date.fromisoformat(end)
@@ -145,6 +149,10 @@ class DecisionsSpider(scrapy.Spider):
                 description=(row.css("p.description::text").get() or "").strip() or None,
                 published_date=(row.css("span.date::text").get() or "").strip() or None,
             )
+
+            # Discovery mode: count the record but don't fetch the document.
+            if not self.download:
+                continue
 
             # Fast re-run mode (off by default): don't even fetch a known id.
             if self._skip_repo is not None and self._skip_repo.has_identifier(identifier):

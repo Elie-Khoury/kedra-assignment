@@ -36,9 +36,11 @@ AUTOTHROTTLE_TARGET_CONCURRENCY = _s.autothrottle_target_concurrency
 # the built-in does not do.
 RETRY_ENABLED = True
 RETRY_TIMES = _s.retry_times
+# Keep the built-in RetryMiddleware (priority 550) doing the retrying; our
+# middleware sits just downstream (551 -> runs first on the response path) and
+# adds the Retry-After / backoff pacing the built-in lacks.
 DOWNLOADER_MIDDLEWARES = {
-    "scrapy.downloadermiddlewares.retry.RetryMiddleware": None,
-    "wrc_pipeline.scrapy_app.middlewares.RetryAfterMiddleware": 550,
+    "wrc_pipeline.scrapy_app.middlewares.RetryAfterMiddleware": 551,
 }
 
 # --- Misc -----------------------------------------------------------------
