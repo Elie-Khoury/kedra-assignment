@@ -12,22 +12,22 @@ You already own most of the hard parts of this: MongoDB (deeply), Docker & Compo
 
 The site is the WRC/Labour Court *Decisions & Determinations* database. Facts you can confirm yourself that change the whole approach:
 
-- It is a **server-rendered search form** (classic request/response HTML), not a JavaScript single-page app. That almost certainly means you do **not** need a headless browser (Selenium/Playwright) — the single biggest performance decision you'll make.
-- The form has the four **bodies** as checkboxes (Employment Appeals Tribunal, Equality Tribunal, Labour Court, Workplace Relations Commission) plus **Start Date / Finish Date** and a keyword box.
-- Results are **paginated** (10 per page) over a very large corpus (tens of thousands of records total).
-- Each result links either to a **PDF** or to an **HTML decision page** — you must handle both, and the assignment treats them differently.
+- It is a **server-rendered search form** (classic request/response HTML), not a JavaScript single-page app — confirmed live: every result row is present in the raw HTML, with **no cookies or session required**. You do **not** need a headless browser (Selenium/Playwright) — the single biggest performance decision you'll make. Under the hood it's ASP.NET WebForms (a ~372 KB `__VIEWSTATE`), but the form POST just 302-redirects to a clean GET URL, so you can skip the form entirely.
+- The whole search is addressable as a **plain GET**: `/en/search/?decisions=1&q=<keyword>&from=DD/MM/YYYY&to=DD/MM/YYYY&body=<ids>&pageNumber=<n>` — where `body` takes the four checkbox values, comma-separated: Equality Tribunal = 1, Employment Appeals Tribunal = 2, Labour Court = 3, WRC = 15376. Dates accept `DD/MM/YYYY` (ISO `YYYY-MM-DD` also works).
+- Results are **paginated** (10 per page) over a very large corpus (~65,000 records across all four bodies, mid-2026).
+- Result links are **HTML decision pages** under `/en/cases/YYYY/<month>/<ref>.html` — a 93-link live sample across bodies and years found **zero PDFs in the listings**. The assignment still demands a PDF/DOC branch, so keep both code paths — but classify by the response **`Content-Type` header**, not the URL extension (some URLs 301-redirect, e.g. mixed-case paths to lowercase, so follow redirects and read the final headers).
 
-Your first task (before any Scrapy code): open the site in your browser, turn on **DevTools → Network**, run a search, page through results, and watch exactly what request the page makes. Is it a GET with query parameters in the URL, or a form POST? What are the parameter names for body, dates, and page number? You are going to **replicate that request directly** in Scrapy rather than "clicking" the page.
+Your first task (before any Scrapy code): reproduce the above yourself — open **DevTools → Network**, run a search, page through, and confirm the parameters haven't changed. You are going to **replicate that GET directly** in Scrapy rather than "clicking" the page. Two data quirks to note while you're there: dates render day-first (`17/07/2025`), and some old records have an **empty date** — parse defensively.
 
-> **THE #1 EFFICIENCY LEVER — talk to the endpoint, not the browser:** A headless browser renders CSS, runs JS, and paints pixels — hundreds of milliseconds and lots of memory per page, and it barely parallelises. Issuing the same HTTP request Scrapy-native is 10–100× cheaper and scales cleanly. If a site is server-rendered (this one is), a browser is pure waste. Rule of thumb: only reach for a browser when the data literally does not exist in the HTML response and is injected by JavaScript. Verify with "View Source" / the Network tab — don't assume.
+> **THE #1 EFFICIENCY LEVER — talk to the endpoint, not the browser:** A headless browser renders CSS, runs JS, and paints pixels — hundreds of milliseconds and lots of memory per page, and it barely parallelises. Issuing the same HTTP request Scrapy-native is 10–100× cheaper and scales cleanly. If a site is server-rendered (this one is), a browser is pure waste. Rule of thumb: only reach for a browser when the data literally isn't in the HTML response and is injected by JavaScript — verify with "View Source", don't assume.
 
-> **WATCH OUT — pagination caps:** The corpus is huge and search UIs almost always **cap how deep you can paginate** (e.g. you can see "1–10 of 62,789" but the site refuses to serve past page N). This is *the* reason the assignment forces date partitioning: slice each body's results into windows small enough that every window returns fewer records than that cap, so you can page through **all** of them. Test the cap early — it directly drives your partition size.
+> **WATCH OUT — pagination edge cases (measured on the live site):** There is **no pagination depth cap** — a broad search serves every page up to the true last one (page 6,521 of 65,203 results at 10/page). One page past the end returns a normal HTTP 200 saying *"There are no search results fitting your keywords"* (0 items, no pager) — an **empty page is your stop condition**, not an error status. Two traps: wildly out-of-range page numbers (7,000+) make the server **hang with no response**, so always set a download timeout and never probe page numbers blindly; and the *"Shows 1 to 10 of N results"* total is populated on the form-POST response but **empty on GET pager pages**, so count records as you page rather than trusting a banner. Date partitioning is still the right design — the assignment mandates it, and small windows buy parallelism, cheap retries, and resumable idempotent units — it just isn't forced by a server-side cap.
 
 ---
 
 ## 2. Scrapy — the framework you have to learn
 
-Scrapy is an async crawling framework. The mental model maps almost perfectly onto something you already know cold — the **Node.js event loop**. It is single-process, non-blocking, and I/O-concurrent: you never manage threads. You *yield* Requests (the engine schedules and downloads them concurrently) and *yield* Items (structured records that flow through a pipeline). Historically it ran on Twisted; as of Scrapy 2.13 (2025) it defaults to a native **asyncio** reactor, so modern spiders use `async def`.
+Scrapy is an async crawling framework. The mental model maps almost perfectly onto something you already know cold — the **Node.js event loop**. It is single-process, non-blocking, and I/O-concurrent: you never manage threads. You *yield* Requests (the engine schedules and downloads them concurrently) and *yield* Items (structured records that flow through a pipeline). It runs on Twisted; since Scrapy 2.13 (May 2025 — current stable is 2.16, May 2026, Python ≥ 3.10) the default reactor is Twisted's asyncio-based `AsyncioSelectorReactor`, so modern spiders use `async def` and can await asyncio libraries.
 
 ### The moving parts (learn these five names)
 
@@ -41,6 +41,7 @@ A spider is small — the skeleton looks like this:
 
 ```python
 import scrapy
+from urllib.parse import urlencode
 
 class DecisionsSpider(scrapy.Spider):
     name = "wrc"
@@ -49,30 +50,34 @@ class DecisionsSpider(scrapy.Spider):
         super().__init__(**kw)
         # windows + bodies are computed from config, then yielded as requests
 
-    async def start(self):                       # replaces start_requests()
+    async def start(self):                       # replaces start_requests() since 2.13
         for body in self.bodies:
             for win in self.windows:             # e.g. one per month
-                yield scrapy.FormRequest(
-                    self.search_url,
-                    formdata=self.query(body, win),   # the params you found in DevTools
-                    cb_kwargs={"body": body, "win": win},
-                    callback=self.parse_results,
-                )
+                yield self.page_request(body, win, page=1)
 
-    def parse_results(self, response, body, win):
-        for row in response.css("div.result"):   # selectors from the real markup
+    def page_request(self, body, win, page):
+        params = {"decisions": 1, "body": body.site_id, "pageNumber": page,
+                  "from": win.start.strftime("%d/%m/%Y"), "to": win.end.strftime("%d/%m/%Y")}
+        return scrapy.Request(f"{self.search_url}?{urlencode(params)}",  # plain GET — no form, no viewstate
+                              cb_kwargs={"body": body, "win": win, "page": page},
+                              callback=self.parse_results)
+
+    def parse_results(self, response, body, win, page):
+        rows = response.css("li.each-item")      # selectors from the real markup
+        for row in rows:
             yield {
-                "identifier":  row.css("...").get(),
-                "description": row.css("...").get(),
-                "published":   row.css("...").get(),
-                "doc_url":     response.urljoin(row.css("a::attr(href)").get()),
-                "body":        body,
+                "identifier":  row.css("h2.title a::text").get(),
+                "description": row.css("p.description::text").get(),
+                "published":   row.css("span.date::text").get(),   # DD/MM/YYYY; sometimes empty
+                "doc_url":     response.urljoin(row.css("h2.title a::attr(href)").get()),
+                "body":        body.name,
                 "partition_date": win.start,
             }
-        if (nxt := response.css("a.next::attr(href)").get()):
-            yield response.follow(nxt, self.parse_results,
-                                  cb_kwargs={"body": body, "win": win})
+        if rows:                                 # empty page = past the end -> stop paging
+            yield self.page_request(body, win, page + 1)
 ```
+
+(If you ever *do* need to submit a form — a POST-only site, a login — the classic tool is `scrapy.FormRequest` / `FormRequest.from_response`, which auto-prefills hidden fields like ASP.NET's `__VIEWSTATE`. It's deprecated in Scrapy 2.16 for the `form2request` library — but this site needs neither: the GET above is the whole story.)
 
 And the pipeline is where idempotency, hashing, and storage happen:
 
@@ -123,23 +128,26 @@ CONCURRENT_REQUESTS            = 16   # total requests in flight across the whol
 CONCURRENT_REQUESTS_PER_DOMAIN = 8    # cap for this single site (politeness lever)
 ```
 
+One version gotcha: the library *fallback* for `CONCURRENT_REQUESTS_PER_DOMAIN` is 8, but since Scrapy 2.13.3 the `startproject` template writes `CONCURRENT_REQUESTS_PER_DOMAIN = 1` (and `DOWNLOAD_DELAY = 1`) into new projects' `settings.py` — check your generated settings rather than assuming the old defaults. (`CONCURRENT_REQUESTS_PER_IP` was deprecated in Scrapy 2.14 — ignore older tutorials that reach for it.)
+
 This is exactly the Node.js intuition: one thread, thousands of overlapping I/O operations. The difference between a slow and a fast scraper here is almost never CPU — it's how many requests you safely keep in flight.
 
 ### 3.3 The core tension: fast vs. blocked — and how AutoThrottle resolves it
 
-The assignment says "the fastest way… without getting blocked." Those pull in opposite directions: hammer the server and you get rate-limited (429) or banned, which is *far* slower than being polite. The professional answer is **AutoThrottle**, Scrapy's adaptive throttler. Instead of a fixed delay you guess at, it measures the server's response latency and continuously adjusts: if a response takes `L` seconds and you want `N` concurrent requests, it aims for a delay of `L / N`. It speeds up when the server is happy and backs off when latency climbs or errors appear.
+The assignment says "the fastest way… without getting blocked." Those pull in opposite directions: hammer the server and you get rate-limited (429) or banned, which is *far* slower than being polite. The professional answer is **AutoThrottle**, Scrapy's adaptive throttler. Instead of a fixed delay you guess at, it measures the server's response latency and continuously adjusts: if a response takes `L` seconds and you target `N` concurrent requests, it aims for a delay of `L / N` (each new delay is the average of the previous delay and that target, clamped between `DOWNLOAD_DELAY` and `AUTOTHROTTLE_MAX_DELAY`). It speeds up when the server is happy; non-200 responses can raise the delay but never lower it.
 
 ```python
-AUTOTHROTTLE_ENABLED            = True
-AUTOTHROTTLE_START_DELAY         = 1.0
-AUTOTHROTTLE_MAX_DELAY           = 15.0   # ceiling when the server is slow
-AUTOTHROTTLE_TARGET_CONCURRENCY  = 4.0    # avg parallel requests it aims for
-RETRY_ENABLED = True
-RETRY_TIMES   = 3                          # retry transient 5xx / timeouts
-# honour 429 Retry-After; back off, don't just re-hammer
+AUTOTHROTTLE_ENABLED            = True    # off by default
+AUTOTHROTTLE_START_DELAY         = 1.0    # library default: 5.0
+AUTOTHROTTLE_MAX_DELAY           = 15.0   # ceiling when the server is slow (default: 60)
+AUTOTHROTTLE_TARGET_CONCURRENCY  = 4.0    # avg it aims for (default: 1.0 — a target, not a hard cap)
+RETRY_ENABLED = True                       # on by default; 429 is already in RETRY_HTTP_CODES
+RETRY_TIMES   = 3                          # extra attempts beyond the first (default: 2)
 ```
 
-> **"Not getting blocked" done right:** For a public government legal database, aggressive evasion (rotating proxies, faking browsers) is both unnecessary and a bad look in an interview. The correct posture is **polite and sustainable**: send a real, identifiable User-Agent with a contact; respect robots.txt where reasonable; cap per-domain concurrency; add mild randomisation; and **back off on 429/503** instead of retrying instantly. Politeness isn't the opposite of speed — it's what lets you run for hours without being cut off.
+> **WATCH OUT — what RetryMiddleware does *not* do:** on 429/5xx it just re-enqueues a copy of the request at lower priority (`RETRY_PRIORITY_ADJUST = -1`) — **no delay, no exponential backoff, and it ignores `Retry-After`** (a still-open Scrapy feature request, issue #3849). Pacing between retries comes only from `DOWNLOAD_DELAY`/AutoThrottle. To honour `Retry-After` on 429/503, write a small custom downloader middleware around the documented `get_retry_request()` helper — knowing where built-in ends and custom begins is a strong interview point.
+
+> **"Not getting blocked" done right:** For a public government legal database, aggressive evasion (rotating proxies, faking browsers) is both unnecessary and a bad look in an interview. The correct posture is **polite and sustainable**: send a real, identifiable User-Agent with a contact; cap per-domain concurrency; and **back off on 429/503** instead of retrying instantly (delay jitter is already built in — `RANDOMIZE_DOWNLOAD_DELAY` applies 0.5–1.5× whenever `DOWNLOAD_DELAY` > 0). **robots.txt deserves an explicit position, not hand-waving:** it declares no crawl-delay and allows `/en/search/`, but it **disallows `/en/Cases/`** — the very section every decision page lives in. (The rule is capital-C while the live URLs are lowercase, and RFC 9309 path matching is case-sensitive, so a spec-strict parser — including Scrapy's Protego with `ROBOTSTXT_OBEY = True` — would technically allow the lowercase URLs. That's a casing loophole, not permission.) The assignment requires downloading those documents, so do it politely and identifiably — but *name the tension in your write-up*; noticing the exclusion counts for far more than pretending it isn't there. Politeness isn't the opposite of speed — it's what lets you run for hours without being cut off.
 
 ### 3.4 The fastest request is the one you never send
 
@@ -193,7 +201,7 @@ This part plays to what you know. The design is small:
 
 ### Object storage (blob store) — new, but small
 
-Use **MinIO**: an S3-compatible object store that runs as one Docker container (`minio/minio`). You talk to it with `boto3` or the `minio` Python client — create a bucket, `put_object`, done. Blobs (PDFs/HTML) live here, *not* in Mongo; the DB holds only metadata plus the storage key. That separation (metadata store vs. blob store) is a core data-engineering pattern and worth stating explicitly.
+Use **MinIO**: an S3-compatible object store that runs as one Docker container. The classic `minio/minio` Docker Hub image still works but was archived/frozen in late 2025; the maintained community image is `quay.io/minio/minio` (defaults: S3 API on 9000, web console on 9001, credentials `minioadmin:minioadmin`). You talk to it with `boto3` (`endpoint_url="http://localhost:9000"`) or the `minio` Python client — create a bucket, `put_object` (requires a `length`, or use `fput_object` for files), done. Pin `minio~=7.2`: the client's unreleased master switches to keyword-only arguments. Blobs (PDFs/HTML) live here, *not* in Mongo; the DB holds only metadata plus the storage key. That separation (metadata store vs. blob store) is a core data-engineering pattern and worth stating explicitly.
 
 ### NoSQL, Docker Compose, config, logging
 
@@ -211,7 +219,7 @@ Use **MinIO**: an S3-compatible object store that runs as one Docker container (
 The doc says running from the CLI is acceptable but an orchestrator "carries significant weight." Take that weight. An orchestrator gives you dependency handling (ingest → transform), retries, scheduling, observability, and — crucially here — **partitions**. Of the three options offered (Dagster, Airflow, Modal), **Dagster** is the strongest fit for this specific task:
 
 - **Native date partitions** are its best-in-class feature and map *directly* onto requirement 3. You declare a monthly partition scheme once (`MonthlyPartitionsDefinition`) and each month is a first-class, independently runnable, back-fillable unit. That is the assignment's "iterate on a time-period basis" requirement, for free.
-- **Best local dev experience** — `dagster dev` gives you a local UI with the asset graph, run history, and logs. Great for a take-home and great to demo live in the interview.
+- **Best local dev experience** — `dg dev` (the modern CLI; the older `dagster dev` still works but is officially superseded) gives you a local UI with the asset graph, run history, and logs. Great for a take-home and great to demo live in the interview.
 - **Assets model your two zones naturally** — a landing asset and a transformed asset with an explicit dependency between them *is* "ingestion and transformation as separate tasks with proper dependency handling."
 - **IO Managers / resources** cleanly separate "how data is stored" (Mongo, MinIO) from "how it's computed," and let you inject test doubles — which is why Dagster is so testable.
 
@@ -220,22 +228,24 @@ The doc says running from the CLI is acceptable but an orchestrator "carries sig
 The shape you're aiming for:
 
 ```python
-from dagster import asset, MonthlyPartitionsDefinition
+from dagster import AssetExecutionContext, Definitions, asset, MonthlyPartitionsDefinition
 
-monthly = MonthlyPartitionsDefinition(start_date="2024-01-01")
+monthly = MonthlyPartitionsDefinition(start_date="2024-01-01")   # must be a first-of-month date
 
 @asset(partitions_def=monthly)
-def landing_decisions(context):          # one run per month, per the partition key
-    window = context.partition_time_window
-    run_scrapy(window)                    # ingest that month across all four bodies
+def landing_decisions(context: AssetExecutionContext):   # one run per month, per the partition key
+    window = context.partition_time_window                # half-open: [start, end)
+    run_scrapy(window)                                    # ingest that month across all four bodies
 
 @asset(partitions_def=monthly, deps=[landing_decisions])
-def transformed_decisions(context):       # depends on landing -> runs after it
+def transformed_decisions(context: AssetExecutionContext):  # depends on landing -> runs after it
     window = context.partition_time_window
     transform(window)                     # BeautifulSoup clean, rename, new bucket + collection
+
+defs = Definitions(assets=[landing_decisions, transformed_decisions])  # what `dg dev` loads
 ```
 
-Learn: Dagster's *Software-defined Assets*, *Partitions & Backfills*, and *Resources/IO Managers* pages. A weekend is enough to get this running locally.
+Learn: Dagster's *Assets* (the docs' current name for software-defined assets), *Partitions and backfills*, and *External resources / I/O managers* pages. A weekend is enough to get this running locally.
 
 ---
 
@@ -243,7 +253,7 @@ Learn: Dagster's *Software-defined Assets*, *Partitions & Backfills*, and *Resou
 
 A separate step that reads the landing zone and produces a cleaned "silver" layer. Given a date range, it fetches metadata from Mongo, pulls each file from MinIO, and:
 
-- **PDF/DOC → leave untouched** (pass through).
+- **PDF/DOC → leave untouched** (pass through). Classify by the `Content-Type` you recorded at download time (or by sniffing the bytes), not the URL extension.
 - **HTML → extract just the decision content** with BeautifulSoup, dropping nav bars, headers, footers and buttons (see the highlighted "Relevant content" region in the assignment screenshot). Then **recompute the hash** on the cleaned file.
 - **Rename every file to `identifier.ext`**, store in a **new** bucket, and write metadata (new path + new hash) to a **new** collection. Never touch the landing data.
 
@@ -255,8 +265,8 @@ BeautifulSoup approach: identify the main content container in the decision page
 
 They ask for a one-page write-up on four things. Prepare a crisp position on each:
 
-- **Partition size** — the trade-off: too small = lots of tiny queries and overhead; too large = risk hitting the pagination cap (so you miss records), coarser retries, more memory per unit, less parallelism. **Monthly** is a sensible default given the volume; justify it against the cap you measured, and note you'd go weekly for the densest bodies/years if a month exceeds the cap.
-- **Retries & rate limiting** — AutoThrottle for adaptive pacing + RetryMiddleware with bounded exponential backoff + honouring 429/Retry-After. One or two sentences.
+- **Partition size** — the trade-off: too small = lots of tiny queries and overhead; too large = coarser retries (one failure poisons a bigger re-run unit), more memory per unit, less parallelism — and on many sites a pagination-depth risk, though **this one has no cap (measured)**. **Monthly** is a sensible default: ~65k records over ~30 years averages a few hundred per body-month, i.e. a few dozen pages. Justify it with the numbers you measured, and note you'd go weekly if a source's densest windows grew too large.
+- **Retries & rate limiting** — AutoThrottle for adaptive pacing + RetryMiddleware (429 is already in its default retry codes) + a small custom middleware to honour `Retry-After` with bounded backoff, because Scrapy doesn't do that out of the box. One or two sentences.
 - **Deduplication** — identifier as the natural unique key (unique index) + SHA-256 content hash for change detection; re-runs are near-no-ops.
 - **Scaling to 50+ sources** — the big one (next).
 
@@ -268,7 +278,7 @@ They ask for a one-page write-up on four things. Prepare a crisp position on eac
 
 In dependency order — learn a piece, then wire it in. Don't study everything before building.
 
-1. **Recon** — DevTools on the site; find the search request, params, pagination, the result cap, PDF vs HTML links.
+1. **Recon** — DevTools on the site; confirm the GET params, the empty-page stop condition (no depth cap), that result links are the HTML case pages, and spot-check `Content-Type` on a few downloads.
 2. **Scrapy core** — tutorial + one throwaway spider that lists results for one body/one month.
 3. **Extraction** — selectors for all metadata fields; add the download step (stream + hash).
 4. **Storage** — MinIO + Mongo in Docker Compose; wire the item pipeline (upsert + blob + path + hash).
@@ -283,9 +293,9 @@ In dependency order — learn a piece, then wire it in. Don't study everything b
 ## 10. What to read (curated, not a firehose)
 
 - **Scrapy docs** — Tutorial, Architecture overview, Item Pipeline, AutoThrottle, HttpCache, Settings. (docs.scrapy.org)
-- **Dagster docs** — Software-defined Assets, Partitions & Backfills, Resources / IO Managers. (docs.dagster.io)
+- **Dagster docs** — Assets, Partitions and backfills, External resources / I/O managers. (docs.dagster.io)
 - **MinIO** — Docker quickstart + the Python client / boto3 S3 examples.
-- **PyMongo** — upserts, `create_index(unique=True)`, bulk write operations.
+- **PyMongo** — upserts, `create_index(unique=True)`, bulk write operations. (Narrative docs now live on mongodb.com's PyMongo driver pages; readthedocs keeps the API reference.)
 - **BeautifulSoup** — searching the tree, `.decompose()`; skim `trafilatura` for boilerplate removal.
 - **pydantic-settings** for config; **structlog** for JSON logging; **tenacity** for retries.
 
@@ -298,11 +308,11 @@ They explicitly said you must explain **every** decision. If you can answer all 
 - [ ] Why Scrapy, and why no headless browser for this site (server-rendered → async HTTP is 10–100× cheaper).
 - [ ] Why the work is I/O-bound, and why that means concurrency — not more CPU — is the performance lever.
 - [ ] How AutoThrottle works (delay ≈ latency / target-concurrency) and why it beats a guessed fixed delay.
-- [ ] Why politeness (real UA, per-domain caps, backing off on 429) is what keeps you fast, not what slows you down.
+- [ ] Why politeness (real UA, per-domain caps, backing off on 429) is what keeps you fast, not what slows you down — and your explicit position on robots.txt's `/en/Cases/` exclusion.
 - [ ] How idempotency makes re-runs near-instant, and how the SHA-256 hash detects changes.
 - [ ] How you reconciled "don't mutate the landing zone" with "detect changes" (append/version, don't overwrite).
 - [ ] Why metadata lives in Mongo and blobs live in MinIO — the metadata-store / blob-store split.
-- [ ] How you chose the partition size, and how the pagination cap drove it.
+- [ ] How you chose the partition size, and what you measured about pagination (no depth cap; empty page = stop condition; far-past-end pages hang, so timeouts matter).
 - [ ] Why Dagster, and how assets + monthly partitions map onto the ingest → transform requirement.
 - [ ] How you measured throughput (Scrapy stats) and where the real bottleneck was.
 - [ ] What you'd change for 50+ sources (config + adapters + shared pipeline + horizontal scale).
