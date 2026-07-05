@@ -1,0 +1,64 @@
+"""Dagster orchestration: ingest -> transform as two dependent, partitioned assets.
+
+WHY Dagster (see ARCHITECTURE.md / DECISIONS.md for the full comparison):
+native monthly time-partitions map directly onto requirement 3 ("iterate on a
+time-period basis"), and the asset graph gives ingest -> transform a first-class,
+independently backfillable dependency (requirement: "ingestion and
+transformation as separate tasks with proper dependency handling").
+
+Run locally with:  dagster dev -m wrc_pipeline.orchestration.definitions
+"""
+
+# NOTE: deliberately NOT using `from __future__ import annotations` here.
+# Dagster's @asset decorator validates the `context` parameter's type hint by
+# comparing the actual annotation object to AssetExecutionContext; PEP 563
+# (postponed evaluation) would turn that into the string "AssetExecutionContext"
+# instead, and Dagster's check fails on the string. Every other module in this
+# project uses the future-import; this one can't.
+
+from dagster import (
+    AssetExecutionContext,
+    Definitions,
+    MonthlyPartitionsDefinition,
+    asset,
+)
+
+from wrc_pipeline.cli import run_scrape
+from wrc_pipeline.transform.run import run_transform
+
+# A monthly partition per body-month is coarser-grained than we'd like (one
+# run scrapes all four bodies for the month), but keeps the asset graph simple
+# and matches the assignment's example ("monthly partitions between
+# 01-01-2024 and 01-01-2025"). See DECISIONS.md for the finer-grained
+# alternative (one partition per body x month) and why we didn't need it at
+# this volume.
+monthly_partitions = MonthlyPartitionsDefinition(start_date="2024-01-01")
+
+
+@asset(partitions_def=monthly_partitions)
+def landing_decisions(context: AssetExecutionContext) -> None:
+    """Scrape all configured bodies for one monthly partition into the landing zone.
+
+    Idempotent: re-running a partition re-fetches but only inserts genuinely
+    new/changed (identifier, file_hash) rows (see storage/mongo.py).
+    """
+    window = context.partition_time_window  # half-open [start, end)
+    start, end = window.start.date().isoformat(), window.end.date().isoformat()
+    context.log.info(f"landing_decisions partition={context.partition_key} window=[{start}, {end})")
+    run_scrape(start=start, end=end, bodies=None)
+
+
+@asset(partitions_def=monthly_partitions, deps=[landing_decisions])
+def transformed_decisions(context: AssetExecutionContext) -> None:
+    """Clean + rename landing documents for one monthly partition into the silver zone.
+
+    Depends on ``landing_decisions`` for the SAME partition key, so Dagster
+    only lets this run after that month's ingest has completed.
+    """
+    window = context.partition_time_window
+    start, end = window.start.date().isoformat(), window.end.date().isoformat()
+    context.log.info(f"transformed_decisions partition={context.partition_key} window=[{start}, {end})")
+    run_transform(start=start, end=end)
+
+
+defs = Definitions(assets=[landing_decisions, transformed_decisions])
