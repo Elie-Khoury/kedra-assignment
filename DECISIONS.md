@@ -183,6 +183,29 @@ demo live, and its asset-dependency model (`deps=[landing_decisions]`) *is*
 "ingestion and transformation as separate tasks with proper dependency
 handling," expressed directly rather than approximated with task ordering.
 
+### The Dagster landing asset runs the crawl in a subprocess, not in-process
+
+**Chosen:** `landing_decisions` shells out to `python -m wrc_pipeline.cli` via
+`subprocess.run`, checks the exit code, and surfaces the child's stderr on
+failure — rather than calling `run_scrape()` (i.e. `CrawlerProcess`) directly.
+
+**Alternatives considered:** (1) call `run_scrape()` in-process from the asset;
+(2) rely on Dagster's default subprocess-per-run execution to isolate it.
+
+**Why:** Scrapy runs on a Twisted reactor, and **a Twisted reactor cannot be
+restarted within a process**. Calling `CrawlerProcess().start()` in-process
+works for the *first* partition, but the *second* crawl in the same worker
+process (exactly what a backfill does) would raise `ReactorNotRestartable`.
+Option (2) happens to be safe under Dagster's *default* executor (each run gets
+its own subprocess) but is fragile — it silently breaks under
+`in_process_executor`, or if a single run ever materialises two crawl assets.
+Running each crawl in an explicit subprocess makes reactor isolation a property
+of *our* code, not of the deployment's config: safe under any executor, any
+backfill size. The cost — losing in-process exception propagation — is handled
+by checking the child's return code and re-raising with its stderr, so Dagster
+still sees and reports failures. This is the standard, defensible pattern for
+driving Scrapy from an orchestrator.
+
 ### One partition = one month across all four bodies (not one per body-month)
 
 **Chosen:** `landing_decisions` scrapes all configured bodies inside a single

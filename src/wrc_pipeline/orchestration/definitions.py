@@ -16,6 +16,9 @@ Run locally with:  dagster dev -m wrc_pipeline.orchestration.definitions
 # instead, and Dagster's check fails on the string. Every other module in this
 # project uses the future-import; this one can't.
 
+import subprocess
+import sys
+
 from dagster import (
     AssetExecutionContext,
     Definitions,
@@ -23,7 +26,6 @@ from dagster import (
     asset,
 )
 
-from wrc_pipeline.cli import run_scrape
 from wrc_pipeline.transform.run import run_transform
 
 # A monthly partition per body-month is coarser-grained than we'd like (one
@@ -39,13 +41,31 @@ monthly_partitions = MonthlyPartitionsDefinition(start_date="2024-01-01")
 def landing_decisions(context: AssetExecutionContext) -> None:
     """Scrape all configured bodies for one monthly partition into the landing zone.
 
+    The crawl runs in a **subprocess** (``python -m wrc_pipeline.cli``), not
+    in-process. This is deliberate: Scrapy runs on a Twisted reactor that
+    cannot be restarted within a process, so calling ``CrawlerProcess`` directly
+    would break the second partition of any backfill that reuses the worker. A
+    fresh subprocess per partition sidesteps that entirely, regardless of
+    Dagster's executor/launcher config. See DECISIONS.md.
+
     Idempotent: re-running a partition re-fetches but only inserts genuinely
     new/changed (identifier, file_hash) rows (see storage/mongo.py).
     """
     window = context.partition_time_window  # half-open [start, end)
     start, end = window.start.date().isoformat(), window.end.date().isoformat()
     context.log.info(f"landing_decisions partition={context.partition_key} window=[{start}, {end})")
-    run_scrape(start=start, end=end, bodies=None)
+
+    result = subprocess.run(
+        [sys.executable, "-m", "wrc_pipeline.cli", "--start", start, "--end", end],
+        capture_output=True,
+        text=True,
+    )
+    if result.stdout:
+        context.log.info(result.stdout[-4000:])  # the structured run_summary lives here
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"scrape subprocess failed (exit {result.returncode}): {result.stderr[-2000:]}"
+        )
 
 
 @asset(partitions_def=monthly_partitions, deps=[landing_decisions])

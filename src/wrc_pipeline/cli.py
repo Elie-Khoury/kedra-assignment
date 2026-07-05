@@ -2,8 +2,10 @@
 
     wrc-scrape --start 2024-01-01 --end 2024-04-01 --bodies WRC,LC
 
-``run_scrape`` is the reusable core (also called by the Dagster landing asset);
-``scrape_main`` is the argparse wrapper exposed as the ``wrc-scrape`` script.
+``run_scrape`` is the reusable core; ``scrape_main`` is the argparse wrapper
+exposed both as the ``wrc-scrape`` script and via ``python -m wrc_pipeline.cli``
+(which the Dagster landing asset invokes as a subprocess — see
+orchestration/definitions.py for why it shells out rather than calling in-process).
 """
 
 from __future__ import annotations
