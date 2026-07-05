@@ -1,8 +1,8 @@
 # Decisions log
 
-Every significant choice, the alternatives considered, and why. Written to be
-studied before a technical interview — each entry should let you explain the
-trade-off out loud, not just recite the choice.
+Every significant choice, the alternatives considered, and why. Each entry
+captures the trade-off behind a decision so the rationale is clear to any reader
+of the codebase, not just the outcome.
 
 ---
 
@@ -22,9 +22,9 @@ zero benefit — the data is already in the first response. The form POST works
 too (viewstate is accepted without cookies or `__EVENTVALIDATION`), but it's
 strictly more complex for no gain, since the GET recipe is public and stable.
 `FormRequest` is also deprecated in Scrapy 2.16 (in favour of `form2request`),
-one more reason to avoid depending on it. **Defend:** "I verified the network
-request live before writing a line of Scrapy code, and picked the simplest
-mechanism that reproduces it."
+one more reason to avoid depending on it. In short: the network request was
+verified live before writing any Scrapy code, and the simplest mechanism that
+reproduces it was chosen.
 
 ### Monthly partitions via a half-open date window
 
@@ -98,11 +98,10 @@ storing — so the stored file's hash and the computed hash always agree, and
 identical decision content always hashes identically regardless of server-side
 render/cache state.
 
-**Why this matters for the interview:** it's the single best illustration of
-why "hash the bytes" isn't automatically correct — you have to verify the
-bytes are actually deterministic first. Caught by re-running the pipeline
-twice against the live site and asserting zero new inserts, not by reading the
-site's HTML in isolation.
+**Why this matters:** it's a clear illustration of why "hash the bytes" isn't
+automatically correct — you have to verify the bytes are actually deterministic
+first. Caught by re-running the pipeline twice against the live site and
+asserting zero new inserts, not by reading the site's HTML in isolation.
 
 ### Classify by `Content-Type` header, not URL extension
 
@@ -173,9 +172,9 @@ so a future edit doesn't "clean it up" and silently reintroduce the bug.
 **Chosen:** Dagster, `MonthlyPartitionsDefinition`, two `@asset`s connected by
 `deps=[...]`.
 
-**Alternatives considered:** Airflow (also gained asset-partitioning in 3.2,
-per REVIEW_NOTES.md); Modal (serverless compute, a different shape of tool
-entirely — not really an orchestrator for this use case).
+**Alternatives considered:** Airflow (also gained asset-partitioning in 3.2);
+Modal (serverless compute, a different shape of tool entirely — not really an
+orchestrator for this use case).
 
 **Why:** Dagster's partitions are a first-class asset property (not bolted on
 via DAG scheduling tricks), its local dev loop (`dg dev`) is the fastest to

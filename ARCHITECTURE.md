@@ -3,7 +3,7 @@
 ## Partition size: monthly
 
 The corpus is dense enough that pagination alone is fine (no depth cap was found
-on the live site — see REVIEW_NOTES.md — so partitioning isn't required to
+on the live site, so partitioning isn't required to
 avoid missing records), but the assignment mandates a time-period iteration
 regardless, and monthly is the right unit for other reasons: it caps the blast
 radius of a failed run to one month per body (re-run just that partition, not
@@ -19,7 +19,7 @@ redesigning the pipeline — `month_windows()` would become `week_windows()`.
 AutoThrottle (`AUTOTHROTTLE_ENABLED=True`, target concurrency 2, max delay 15s)
 paces requests adaptively from observed latency. Scrapy's built-in
 `RetryMiddleware` retries 429/5xx (up to `RETRY_TIMES`) but does **not** honour
-`Retry-After` or back off — verified against the Scrapy source (REVIEW_NOTES.md).
+`Retry-After` or back off — verified against the Scrapy source.
 We added `RetryAfterMiddleware`, which sits alongside the built-in retry and
 raises the domain's download-slot delay to the `Retry-After` value (or a
 bounded exponential backoff `1s * 2^n`, capped at 60s) before the retry re-runs
