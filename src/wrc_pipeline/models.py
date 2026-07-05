@@ -62,6 +62,7 @@ class DecisionItem:
     file_hash: str | None = None      # sha256 hex of the raw bytes
     content_type: str | None = None   # from the response header, not the URL
     file_ext: str | None = None       # derived from content_type
+    raw_bytes: bytes | None = None    # transient: document body in flight; never persisted
 
 
 @dataclass

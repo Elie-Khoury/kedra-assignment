@@ -1,0 +1,35 @@
+# Storages for the pipeline: MongoDB (metadata) + MinIO (blobs).
+# The pipeline itself runs on the host against these (see README).
+#   docker compose up -d
+services:
+  mongo:
+    image: mongo:7
+    container_name: wrc-mongo
+    ports:
+      - "27017:27017"
+    volumes:
+      - mongo_data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  minio:
+    # Community image. The minimal server image ships no curl/mc, so we rely on
+    # the app's own connection retry rather than a container healthcheck.
+    image: quay.io/minio/minio:latest
+    container_name: wrc-minio
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${WRC_S3_ACCESS_KEY:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${WRC_S3_SECRET_KEY:-minioadmin}
+    ports:
+      - "9000:9000"   # S3 API
+      - "9001:9001"   # web console
+    volumes:
+      - minio_data:/data
+
+volumes:
+  mongo_data:
+  minio_data:

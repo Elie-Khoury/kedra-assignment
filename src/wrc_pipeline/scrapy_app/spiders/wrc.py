@@ -8,15 +8,19 @@ directly, paginating until a page returns zero rows.
 
 from __future__ import annotations
 
+import hashlib
 import re
 from datetime import date
 from urllib.parse import urlencode
 
 import scrapy
+from scrapy.spidermiddlewares.httperror import HttpError
 
 from wrc_pipeline.config import get_settings
+from wrc_pipeline.documents import canonicalize_document
 from wrc_pipeline.models import Body, DecisionItem, PartitionReport
 from wrc_pipeline.partitions import TimeWindow, month_windows
+from wrc_pipeline.storage.objectstore import ext_for_content_type
 
 _WHITESPACE = re.compile(r"\s+")
 
@@ -62,6 +66,13 @@ class DecisionsSpider(scrapy.Spider):
         # One report per (partition, body); emitted at close (requirement 10).
         self.reports: dict[tuple[str, str], PartitionReport] = {}
 
+        # Optional fast re-run mode: skip fetching identifiers already landed.
+        self._skip_repo = None
+        if self.settings_obj.skip_fetch_if_identifier_seen:
+            from wrc_pipeline.storage.mongo import MongoRepo
+
+            self._skip_repo = MongoRepo(self.settings_obj)
+
     # -- request construction ------------------------------------------------
     def _page_url(self, body: Body, window: TimeWindow, page: int) -> str:
         params = {
@@ -88,6 +99,20 @@ class DecisionsSpider(scrapy.Spider):
             self.reports[key] = PartitionReport(partition=window.label, body=body.code)
         return self.reports[key]
 
+    def _report_by_item(self, item: DecisionItem) -> PartitionReport:
+        # Partition label is the YYYY-MM prefix of the ISO partition_date.
+        key = (item.partition_date[:7], item.body)
+        if key not in self.reports:
+            self.reports[key] = PartitionReport(partition=item.partition_date[:7], body=item.body)
+        return self.reports[key]
+
+    # -- report mutations (centralised so counts stay consistent) -----------
+    def mark_scraped(self, item: DecisionItem, changed: bool) -> None:
+        self._report_by_item(item).records_scraped += 1
+
+    def mark_failure(self, item: DecisionItem, status: int | None, reason: str) -> None:
+        self._report_by_item(item).record_failure(item.doc_url, status, reason)
+
     async def start(self):
         for body in self.body_list:
             for window in self.window_list:
@@ -95,6 +120,7 @@ class DecisionsSpider(scrapy.Spider):
 
     # -- parsing -------------------------------------------------------------
     def parse_results(self, response, body: Body, window: TimeWindow, page: int):
+        """Parse one listing page: emit a document request per row, then paginate."""
         report = self._report_for(body, window)
         rows = response.css("li.each-item")
 
@@ -111,16 +137,26 @@ class DecisionsSpider(scrapy.Spider):
                 continue
 
             report.records_found += 1
-            published = (row.css("span.date::text").get() or "").strip() or None
-            description = (row.css("p.description::text").get() or "").strip() or None
-
-            yield DecisionItem(
+            item = DecisionItem(
                 identifier=identifier,
                 doc_url=response.urljoin(href),
                 body=body.code,
                 partition_date=window.partition_date,
-                description=description,
-                published_date=published,
+                description=(row.css("p.description::text").get() or "").strip() or None,
+                published_date=(row.css("span.date::text").get() or "").strip() or None,
+            )
+
+            # Fast re-run mode (off by default): don't even fetch a known id.
+            if self._skip_repo is not None and self._skip_repo.has_identifier(identifier):
+                self.mark_scraped(item, changed=False)
+                continue
+
+            # Fetch the document itself as a normal throttled/retried request.
+            yield scrapy.Request(
+                item.doc_url,
+                callback=self.parse_document,
+                errback=self.doc_errback,
+                cb_kwargs={"item": item},
             )
 
         self.logger.info(
@@ -131,6 +167,30 @@ class DecisionsSpider(scrapy.Spider):
         # Empty page => past the end of this window's results: stop paging.
         if rows:
             yield self._page_request(body, window, page + 1)
+
+    def parse_document(self, response, item: DecisionItem):
+        """Hash + classify a downloaded document, then hand it to the pipeline.
+
+        Requirement 6b: for HTML we store the whole page (``response.body``);
+        the transform step later extracts just the decision content.
+        """
+        content_type = response.headers.get("Content-Type")
+        item.content_type = content_type.decode("latin-1") if content_type else None
+        # Strip volatile render-timing boilerplate so the hash reflects content,
+        # not the server's per-request timing comment (see documents.py).
+        raw = canonicalize_document(response.body, item.content_type)
+        item.raw_bytes = raw
+        item.file_hash = hashlib.sha256(raw).hexdigest()
+        item.file_ext = ext_for_content_type(item.content_type)
+        # Enrich metadata with the decision heading when present (HTML pages).
+        item.title = (response.css("div.content h1::text").get() or "").strip() or None
+        yield item
+
+    def doc_errback(self, failure):
+        """Record a failed document download with URL + status (requirement 10)."""
+        item = failure.request.cb_kwargs.get("item")
+        status = failure.value.response.status if failure.check(HttpError) else None
+        self.mark_failure(item, status, failure.type.__name__)
 
     # -- reporting -----------------------------------------------------------
     def closed(self, reason: str) -> None:
@@ -159,3 +219,6 @@ class DecisionsSpider(scrapy.Spider):
             records_scraped=total_scraped,
             records_failed=total_failed,
         )
+
+        if self._skip_repo is not None:
+            self._skip_repo.close()

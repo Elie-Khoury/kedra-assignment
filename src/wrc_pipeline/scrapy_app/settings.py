@@ -31,11 +31,15 @@ AUTOTHROTTLE_MAX_DELAY = _s.autothrottle_max_delay
 AUTOTHROTTLE_TARGET_CONCURRENCY = _s.autothrottle_target_concurrency
 
 # --- Retries --------------------------------------------------------------
-# 429 is already in RETRY_HTTP_CODES by default. Retry-After honouring and
-# backoff are added by our custom middleware (milestone b), since Scrapy's
-# built-in RetryMiddleware does neither.
+# 429 is already in RETRY_HTTP_CODES by default. Our RetryAfterMiddleware
+# replaces the built-in RetryMiddleware to honour Retry-After + back off, which
+# the built-in does not do.
 RETRY_ENABLED = True
 RETRY_TIMES = _s.retry_times
+DOWNLOADER_MIDDLEWARES = {
+    "scrapy.downloadermiddlewares.retry.RetryMiddleware": None,
+    "wrc_pipeline.scrapy_app.middlewares.RetryAfterMiddleware": 550,
+}
 
 # --- Misc -----------------------------------------------------------------
 # Downloads can be large HTML/PDF; don't warn-spam on big responses.
@@ -46,5 +50,7 @@ LOG_LEVEL = "INFO"
 TELNETCONSOLE_ENABLED = False
 REQUEST_FINGERPRINTER_IMPLEMENTATION = "2.7"
 
-# Item pipelines are wired in milestone b (download + hash + store).
-ITEM_PIPELINES: dict[str, int] = {}
+# Download + hash + store (MinIO blob + Mongo metadata, idempotent).
+ITEM_PIPELINES = {
+    "wrc_pipeline.scrapy_app.pipelines.DownloadHashStorePipeline": 300,
+}
