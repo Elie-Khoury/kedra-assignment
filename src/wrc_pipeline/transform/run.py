@@ -20,7 +20,9 @@ from __future__ import annotations
 import argparse
 import hashlib
 
-from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
+from botocore.exceptions import BotoCoreError, ClientError
+from pymongo.errors import DuplicateKeyError, PyMongoError
+from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponential
 
 from wrc_pipeline.config import Settings, get_settings
 from wrc_pipeline.logging import configure_logging, get_logger
@@ -28,14 +30,27 @@ from wrc_pipeline.storage.mongo import MongoRepo
 from wrc_pipeline.storage.objectstore import ObjectStore
 from wrc_pipeline.transform.html_clean import UnexpectedPageStructure, clean_document
 
-# Retriable I/O errors (network blips against Mongo/MinIO) get a bounded
-# exponential backoff; a bad page's UnexpectedPageStructure is NOT retried —
-# retrying wouldn't change a parsing outcome, it would just delay the failure.
+# The calls below talk to Mongo (via pymongo) and MinIO (via botocore). Those
+# libraries raise their OWN error types, which do NOT inherit from Python's
+# builtin ConnectionError/TimeoutError/OSError — so listing the builtins (as was
+# done before) retried almost nothing. We retry the drivers' errors, but skip a
+# duplicate-key write: the row already exists, so retrying can't change anything.
+# (UnexpectedPageStructure is a parsing error and never reaches these helpers.)
+_RETRIABLE = (PyMongoError, BotoCoreError, ClientError, OSError)
+
+
+def _is_transient(exc: BaseException) -> bool:
+    if isinstance(exc, DuplicateKeyError):
+        return False
+    return isinstance(exc, _RETRIABLE)
+
+
+# Bounded exponential backoff (4 attempts) on those transient I/O errors.
 _retry_io = retry(
     reraise=True,
     stop=stop_after_attempt(4),
     wait=wait_exponential(multiplier=1, min=1, max=10),
-    retry=retry_if_exception_type((ConnectionError, TimeoutError, OSError)),
+    retry=retry_if_exception(_is_transient),
 )
 
 
