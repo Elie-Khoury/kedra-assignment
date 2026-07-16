@@ -144,7 +144,10 @@ class DecisionsSpider(scrapy.Spider):
 
     # -- report mutations (centralised so counts stay consistent) -----------
     def mark_scraped(self, item: DecisionItem, changed: bool) -> None:
-        self._report_by_item(item).records_scraped += 1
+        if changed:
+            self._report_by_item(item).records_scraped += 1
+        else:
+            self._report_by_item(item).records_skipped += 1
 
     def mark_doc_failure(self, item: DecisionItem, status: int | None, reason: str) -> None:
         self._report_by_item(item).record_failure(item.doc_url, status, reason)
@@ -225,7 +228,6 @@ class DecisionsSpider(scrapy.Spider):
         """Record a failed scrape."""
         body = failure.request.cb_kwargs.get("body")
         window = failure.request.cb_kwargs.get("window")
-        page = failure.request.cb_kwargs.get("page")
         url = failure.request.url
         status = failure.value.response.status if failure.check(HttpError) else None
         self.mark_scrape_failure(status, body, window, url, failure.type.__name__)
@@ -241,11 +243,12 @@ class DecisionsSpider(scrapy.Spider):
         configure_logging()
         log = get_logger("wrc.spider")
 
-        total_found = total_scraped = total_failed = 0
+        total_found = total_scraped = total_failed = total_skipped = 0
         for report in self.reports.values():
             log.info("partition_report", **report.as_log())
             total_found += report.records_found
             total_scraped += report.records_scraped
+            total_skipped += report.records_skipped
             total_failed += len(report.failures)
 
         log.info(
@@ -255,6 +258,7 @@ class DecisionsSpider(scrapy.Spider):
             bodies=sorted({k[1] for k in self.reports}),
             records_found=total_found,
             records_scraped=total_scraped,
+            records_skipped=total_skipped,
             records_failed=total_failed,
         )
 

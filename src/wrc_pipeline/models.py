@@ -76,6 +76,7 @@ class PartitionReport:
     body: str        # Body.code
     records_found: int = 0
     records_scraped: int = 0
+    records_skipped: int = 0
     failures: list[dict] = field(default_factory=list)  # {url, status, reason}
 
     def record_failure(self, url: str, status: int | None, reason: str) -> None:
@@ -87,6 +88,7 @@ class PartitionReport:
             "body": self.body,
             "records_found": self.records_found,
             "records_scraped": self.records_scraped,
+            "records_skipped": self.records_skipped,
             "records_failed": len(self.failures),
             "failures": self.failures,
         }
