@@ -31,7 +31,7 @@ class DownloadHashStorePipeline:
 
     def process_item(self, item, spider):
         if item.file_hash is None:  # defensive: parse_document should have set it
-            spider.mark_failure(item, None, "missing_file_hash")
+            spider.mark_doc_failure(item, None, "missing_file_hash")
             raise DropItem(f"no hash for {item.identifier}")
 
         # Change detection / dedup: if this exact content already landed, the
