@@ -1,0 +1,28 @@
+# Dagster instance configuration.
+#
+# WHY this exists: politeness is per-crawler-process. Every monthly partition of
+# `landing_decisions` shells out to its own subprocess (the Twisted reactor can't
+# be restarted in-process), and each of those has its OWN
+# CONCURRENT_REQUESTS_PER_DOMAIN / DOWNLOAD_DELAY / AutoThrottle. They don't
+# coordinate. So a parallel backfill of N months would put up to N x 4
+# simultaneous connections on ONE government website, with each AutoThrottle
+# blind to its siblings -- exactly the burst that trips the 429/503s the
+# RetryAfterMiddleware exists to soften.
+#
+# Reactor-safety (a fresh process per partition) and global politeness are
+# orthogonal concerns: the subprocess design is still right, it just needs a cap
+# ABOVE the process layer. The `wrc_domain` pool (declared on the asset in
+# orchestration/definitions.py) is that cap: at most one landing crawl touches
+# the domain at a time, so the politeness contract holds no matter how wide the
+# backfill is. Transform partitions are unaffected -- they only touch Mongo/MinIO
+# and can still run in parallel.
+#
+# NOTE: this file is only read when DAGSTER_HOME points at the repo root:
+#   $env:DAGSTER_HOME = (Get-Location).Path      # PowerShell
+#   export DAGSTER_HOME="$PWD"                   # bash
+# Without DAGSTER_HOME, `dagster dev` spins up a temporary instance and this
+# limit silently does not apply.
+concurrency:
+  pools:
+    granularity: op
+    default_limit: 1
