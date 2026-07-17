@@ -37,7 +37,7 @@ from wrc_pipeline.transform.run import run_transform
 monthly_partitions = MonthlyPartitionsDefinition(start_date="2024-01-01")
 
 
-@asset(partitions_def=monthly_partitions)
+@asset(partitions_def=monthly_partitions, pool="wrc_domain")
 def landing_decisions(context: AssetExecutionContext) -> None:
     """Scrape all configured bodies for one monthly partition into the landing zone.
 
@@ -47,6 +47,19 @@ def landing_decisions(context: AssetExecutionContext) -> None:
     would break the second partition of any backfill that reuses the worker. A
     fresh subprocess per partition sidesteps that entirely, regardless of
     Dagster's executor/launcher config. See DECISIONS.md.
+
+    ``pool="wrc_domain"`` is what keeps that subprocess design polite. Every
+    throttle knob (CONCURRENT_REQUESTS_PER_DOMAIN, DOWNLOAD_DELAY, AutoThrottle)
+    is per-CrawlerProcess, and separate processes don't coordinate -- so a
+    parallel backfill would put N x 4 simultaneous connections on ONE government
+    site, each AutoThrottle blind to its siblings. Reactor-safety and global
+    politeness are orthogonal: the pool adds the cap ABOVE the process boundary,
+    so at most one landing crawl touches the domain at a time however wide the
+    backfill is. The limit itself lives in dagster.yaml (``default_limit: 1``),
+    which is only read when DAGSTER_HOME points at the repo root.
+
+    Deliberately NOT applied to ``transformed_decisions``: that asset only talks
+    to Mongo/MinIO, never the website, so it can still run partitions in parallel.
 
     Idempotent: re-running a partition re-fetches but only inserts genuinely
     new/changed (identifier, file_hash) rows (see storage/mongo.py).
